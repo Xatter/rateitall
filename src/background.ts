@@ -2,6 +2,23 @@ import { AppMessage, MessageType, PageRatings, RatingData, RatingType, SelectEle
 
 console.log("[background.js] Loaded");
 
+// Section links share a page's ratings. Keep hash routes such as #/menu and #!/menu distinct.
+function ratingsKey(url: string): string {
+    const hash = url.indexOf('#');
+    if (hash === -1 || url[hash + 1] === '/' || url[hash + 1] === '!') return url;
+    return url.slice(0, hash);
+}
+
+async function getPageRatings(url: string): Promise<PageRatings | null> {
+    const key = ratingsKey(url);
+    const stored = await chrome.storage.local.get(key === url ? key : [key, url]);
+    if (key === url || !stored[url]) return stored[key] ?? null;
+
+    // Older versions saved ratings under the full URL. Keep those items on
+    // the original link, letting page-wide ratings win for the same XPath.
+    return { ...stored[url], ...stored[key] };
+}
+
 // SPA navigation: fire when any tab changes URL via the History API
 chrome.webNavigation.onHistoryStateUpdated.addListener((details) => {
     const msg: UrlChangedMessage = { type: MessageType.UrlChanged, url: details.url };
@@ -45,12 +62,11 @@ chrome.runtime.onMessage.addListener((m: AppMessage, sender, sendResponse) => {
                     text: currentSelection.text
                 };
 
-                const stored = await chrome.storage.local.get(url);
-                const existing: PageRatings = stored[url] ?? {};
+                const existing = await getPageRatings(url) ?? {};
                 const isUpdate = existing[currentSelection.path] !== undefined;
 
                 await chrome.storage.local.set({
-                    [url]: { ...existing, [currentSelection.path]: data }
+                    [ratingsKey(url)]: { ...existing, [currentSelection.path]: data }
                 });
 
                 const responseMessage = {
@@ -74,9 +90,7 @@ chrome.runtime.onMessage.addListener((m: AppMessage, sender, sendResponse) => {
         }
 
         case MessageType.RatingsQuery: {
-            chrome.storage.local.get(m.url).then(stored => {
-                sendResponse(stored[m.url] ?? null);
-            });
+            getPageRatings(m.url).then(sendResponse);
             return true;
         }
 

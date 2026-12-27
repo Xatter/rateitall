@@ -94,3 +94,66 @@ test('Rated sendMessage to content script does not throw when tab is gone', asyn
     // sendResponse should still be called despite the sendMessage error
     expect(sendResponse).toHaveBeenCalled();
 });
+
+describe('ratings across URL fragments', () => {
+    const page = 'https://example.com/menu?dish=fish%23chips';
+    const path = '//*[@id="dish"]';
+    const dish = { rating: 4, note: 'Good', text: 'Fish' };
+    const side = { rating: 3, note: '', text: 'Chips' };
+    let storage: Record<string, any>;
+
+    beforeEach(() => {
+        storage = {};
+        mockStorageGet.mockImplementation(async (keys: string | string[]) => {
+            const result: Record<string, any> = {};
+            for (const key of [keys].flat()) {
+                if (key in storage) result[key] = storage[key];
+            }
+            return result;
+        });
+        mockStorageSet.mockImplementation(async items => { Object.assign(storage, items); });
+    });
+
+    function query(url: string) {
+        return new Promise(resolve => messageListener!({ type: MessageType.RatingsQuery, url }, {}, resolve));
+    }
+
+    function rate(url: string, rating: number) {
+        storage.currentSelection = { type: MessageType.Selection, url, path, text: dish.text };
+        return new Promise(resolve => messageListener!({ type: MessageType.Rating, url, rating, note: dish.note }, {}, resolve));
+    }
+
+    test('saves and updates one rating across anchors without changing the response URL', async () => {
+        const url = page + '#lunch';
+        expect(await rate(url, 4)).toMatchObject({ ratingType: RatingType.Added, url });
+        expect(await query(page)).toEqual({ [path]: dish });
+        expect(await query(page + '#dinner')).toEqual({ [path]: dish });
+        expect(await rate(page + '#dinner', 5)).toMatchObject({ ratingType: RatingType.Updated });
+        expect(await query(url)).toEqual({ [path]: { ...dish, rating: 5 } });
+        expect(storage[url]).toBeUndefined();
+    });
+
+    test('preserves query strings, encoded hashes and hash-based routes', async () => {
+        await rate(page, 4);
+        expect(await query(page + '#')).toEqual({ [path]: dish });
+        expect(await query('https://example.com/menu?dish=fish')).toBeNull();
+        expect(await query('https://example.com/menu?dish=pie')).toBeNull();
+        for (const route of ['#/menu', '#!/menu']) {
+            await rate(page + route, 5);
+            expect(await query(page + route + '/other')).toBeNull();
+            expect(await query(page + route)).toEqual({ [path]: { ...dish, rating: 5 } });
+        }
+        expect(await query(page)).toEqual({ [path]: dish });
+    });
+
+    test('keeps legacy anchor ratings and prefers newer page ratings for the same item', async () => {
+        const url = page + '#lunch';
+        storage[url] = { [path]: dish, '//aside': side };
+        expect(await query(url)).toEqual(storage[url]);
+        storage[page] = { [path]: { ...dish, rating: 5 } };
+        expect(await query(url)).toEqual({ ...storage[page], '//aside': side });
+        expect(mockStorageSet).not.toHaveBeenCalled();
+        await rate(url, 2);
+        expect(await query(page)).toEqual({ [path]: { ...dish, rating: 2 }, '//aside': side });
+    });
+});
